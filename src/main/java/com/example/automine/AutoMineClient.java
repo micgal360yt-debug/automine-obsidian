@@ -225,3 +225,26 @@ public class AutoMineClient implements ClientModInitializer {
     }
 
     private void lookAt(MinecraftClient client, Vec3d target) {
+        Vec3d eyes = client.player.getEyePos();
+        double dx = target.x - eyes.x, dy = target.y - eyes.y, dz = target.z - eyes.z;
+        client.player.setYaw((float) (MathHelper.atan2(dz, dx) * (180.0 / Math.PI)) - 90.0f);
+        client.player.setPitch((float) (-(MathHelper.atan2(dy, Math.sqrt(dx * dx + dz * dz)) * (180.0 / Math.PI))));
+    }
+
+    public static class AutoMineConfigScreen extends Screen {
+        protected AutoMineConfigScreen() { super(Text.literal("Ustawienia AutoMine")); }
+        @Override
+        protected void init() {
+            int cx = this.width / 2, cy = this.height / 2;
+            this.addDrawableChild(ButtonWidget.builder(Text.literal("-1 Stak"), b -> { if (targetStacks > 1) targetStacks--; }).dimensions(cx - 110, cy - 10, 60, 20).build());
+            this.addDrawableChild(ButtonWidget.builder(Text.literal("+1 Stak"), b -> { if (targetStacks < 36) targetStacks++; }).dimensions(cx + 50, cy - 10, 60, 20).build());
+            this.addDrawableChild(ButtonWidget.builder(Text.literal("Zamknij"), b -> this.close()).dimensions(cx - 50, cy + 30, 100, 20).build());
+        }
+        @Override
+        public void render(DrawContext context, int mouseX, int mouseY, float delta) {
+            super.render(context, mouseX, mouseY, delta);
+            context.drawCenteredTextWithShadow(this.textRenderer, "§6AutoMine - Konfiguracja", this.width / 2, this.height / 2 - 45, 0xFFFFFF);
+            context.drawCenteredTextWithShadow(this.textRenderer, "Wyrzucaj co: §a" + targetStacks + " stak(ów)", this.width / 2, this.height / 2 - 5, 0xFFFFFF);
+        }
+    }
+}
