@@ -30,6 +30,7 @@ import net.minecraft.util.hit.BlockHitResult;
 import net.minecraft.util.math.BlockPos;
 import net.minecraft.util.math.Box;
 import net.minecraft.util.math.Direction;
+import net.minecraft.util.math.MathHelper;
 import net.minecraft.util.math.Vec3d;
 import net.minecraft.world.World;
 import org.lwjgl.glfw.GLFW;
@@ -61,7 +62,6 @@ public class AutoMineClient implements ClientModInitializer {
     private static KeyBinding toggleKey;
     private static KeyBinding guiKey;
 
-    // Rozbudowane ustawienia w GUI
     private static boolean enabled = false;
     private static boolean autoEat = true;
     private static boolean sealLavaNearPortal = true;
@@ -75,7 +75,7 @@ public class AutoMineClient implements ClientModInitializer {
     private static boolean hudVisible = true;
     private static String homeCommand = "/home";
     private static int depositThreshold = 64;
-    private static int stageTimeoutTicks = 180;
+    private static int stageTimeoutTicks = 200;
 
     private static Stage stage = Stage.IDLE;
     private static int round = 1;
@@ -119,7 +119,7 @@ public class AutoMineClient implements ClientModInitializer {
                 lastPlayerPos = client.player.getEntityPos();
             }
             if (client.world != null && client.world.getRegistryKey() == World.NETHER) {
-                stage = Stage.SEALING_LAVA;
+                stage = sealLavaNearPortal ? Stage.SEALING_LAVA : Stage.MINING_PORTAL;
             } else {
                 stage = Stage.SCANNING_OVERWORLD;
             }
@@ -142,7 +142,7 @@ public class AutoMineClient implements ClientModInitializer {
         Vec3d currentPos = client.player.getEntityPos();
 
         boolean worldChanged = lastWorldKey != null && !lastWorldKey.equals(currentWorld);
-        boolean teleported = lastPlayerPos != null && lastPlayerPos.squaredDistanceTo(currentPos) > 16.0;
+        boolean teleported = lastPlayerPos != null && lastPlayerPos.squaredDistanceTo(currentPos) > 12.0;
 
         lastWorldKey = currentWorld;
         lastPlayerPos = currentPos;
@@ -152,6 +152,7 @@ public class AutoMineClient implements ClientModInitializer {
             pendingScaffoldPos = null;
             stageTicks = 0;
             actionCooldown = 2;
+            client.player.setVelocity(0.0, client.player.getVelocity().y, 0.0);
 
             if (currentWorld == World.NETHER) {
                 stage = sealLavaNearPortal ? Stage.SEALING_LAVA : Stage.MINING_PORTAL;
@@ -283,7 +284,8 @@ public class AutoMineClient implements ClientModInitializer {
         if (blockSlot == -1) return false;
         client.player.getInventory().setSelectedSlot(blockSlot);
 
-        for (Direction dir : Direction.values()) {
+        Direction[] order = {Direction.DOWN, Direction.NORTH, Direction.SOUTH, Direction.EAST, Direction.WEST, Direction.UP};
+        for (Direction dir : order) {
             BlockPos neighbor = targetPos.offset(dir);
             BlockState neighborState = client.world.getBlockState(neighbor);
             if (!neighborState.isAir() && !neighborState.isLiquid() && !neighborState.isReplaceable()) {
@@ -549,7 +551,7 @@ public class AutoMineClient implements ClientModInitializer {
         Vec3d chestCenter = Vec3d.ofCenter(targetChestPos);
         lookAt(client, chestCenter);
         double distSq = client.player.squaredDistanceTo(chestCenter);
-        if (distSq > 12.0) {
+        if (distSq > 9.5) {
             client.options.forwardKey.setPressed(true);
             return;
         }
@@ -558,9 +560,14 @@ public class AutoMineClient implements ClientModInitializer {
 
         if (!(client.player.currentScreenHandler instanceof GenericContainerScreenHandler handler)) {
             if (actionCooldown == 0 && client.interactionManager != null) {
-                BlockHitResult hit = new BlockHitResult(chestCenter, Direction.UP, targetChestPos, false);
-                client.interactionManager.interactBlock(client.player, Hand.MAIN_HAND, hit);
-                actionCooldown = 10;
+                Vec3d topHit = new Vec3d(chestCenter.x, targetChestPos.getY() + 0.9, chestCenter.z);
+                lookAt(client, topHit);
+                BlockHitResult hit = new BlockHitResult(topHit, Direction.UP, targetChestPos, false);
+                ActionResult res = client.interactionManager.interactBlock(client.player, Hand.MAIN_HAND, hit);
+                if (res.isAccepted()) {
+                    client.player.swingHand(Hand.MAIN_HAND);
+                }
+                actionCooldown = 8;
             }
             return;
         }
@@ -623,11 +630,13 @@ public class AutoMineClient implements ClientModInitializer {
         double dy = target.y - eyes.y;
         double dz = target.z - eyes.z;
         double horiz = Math.sqrt(dx * dx + dz * dz);
-        float yaw = (float) (Math.toDegrees(Math.atan2(dz, dx)) - 90.0);
-        float pitch = (float) (-Math.toDegrees(Math.atan2(dy, horiz)));
-        client.player.setYaw(yaw);
-        client.player.setPitch(pitch);
-        client.player.setHeadYaw(yaw);
+        float targetYaw = (float) (Math.toDegrees(Math.atan2(dz, dx)) - 90.0);
+        float targetPitch = MathHelper.clamp((float) (-Math.toDegrees(Math.atan2(dy, horiz))), -90.0f, 90.0f);
+
+        client.player.setYaw(targetYaw);
+        client.player.setPitch(targetPitch);
+        client.player.setHeadYaw(targetYaw);
+        client.player.setBodyYaw(targetYaw);
     }
 
     private static int findScaffoldBlockSlot(MinecraftClient client) {
@@ -783,7 +792,6 @@ public class AutoMineClient implements ClientModInitializer {
             homeField.setChangedListener(val -> homeCommand = val);
             this.addDrawableChild(homeField);
 
-            // Lewa kolumna: Ruch, Podbudowa i Portal
             this.addDrawableChild(ButtonWidget.builder(
                     Text.literal("Bot: " + (enabled ? "§aAKTYWNY" : "§cSTOP")),
                     btn -> {
@@ -823,7 +831,6 @@ public class AutoMineClient implements ClientModInitializer {
                     }
             ).dimensions(leftX, top + 124, colW, 20).build());
 
-            // Prawa kolumna: Zbieranie, Skrzynia, /home i Bezpieczenstwo
             this.addDrawableChild(ButtonWidget.builder(
                     Text.literal("Zbieranie dropu: " + (autoCollectDrops ? "§aON" : "§cOFF")),
                     btn -> {
