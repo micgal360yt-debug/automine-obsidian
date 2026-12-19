@@ -40,15 +40,18 @@ import java.util.List;
 public class AutoMineClient implements ClientModInitializer {
     private static final int OFFHAND_SLOT = 45;
     private static final int HUNGER_THRESHOLD = 14;
+    private static final float LOGOUT_HEALTH_THRESHOLD = 4.0f; // 2 serca
     private static final ItemStack OBSIDIAN_ICON = new ItemStack(Items.OBSIDIAN);
 
     private enum Stage {
         IDLE("Bezczynny"),
-        SEALING_LAVA("Murowanie lawy przy portalu"),
-        MINING_PORTAL("Kopanie portalu"),
-        COLLECTING_OBSIDIAN("Zbieranie obsydianu"),
-        GOING_HOME("Wracanie /home"),
-        DEPOSITING_CHEST("Wkładanie obsydianu do skrzyni (64)");
+        SCANNING_OVERWORLD("Szukam portalu / skrzyni / /home"),
+        ENTERING_PORTAL("Wchodzę do portalu"),
+        SEALING_LAVA("Muruję lawę"),
+        MINING_PORTAL("Kopię portal w Netherze"),
+        COLLECTING_OBSIDIAN("Zbieram obsydian"),
+        GOING_HOME("Wracam /home"),
+        DEPOSITING_CHEST("Odkładam do skrzyni (64)");
 
         final String label;
         Stage(String label) { this.label = label; }
@@ -60,10 +63,12 @@ public class AutoMineClient implements ClientModInitializer {
     private static boolean enabled = false;
     private static boolean autoEat = true;
     private static boolean sealLavaNearPortal = true;
+    private static int lavaSealRadius = 1; // 1 lub 2 bloki
     private static boolean autoDepositAt64 = true;
+    private static boolean autoLogoutLowHp = true;
     private static String homeCommand = "/home";
     private static int depositThreshold = 64;
-    private static int stageTimeoutTicks = 140;
+    private static int stageTimeoutTicks = 160;
 
     private static Stage stage = Stage.IDLE;
     private static int round = 1;
@@ -77,6 +82,8 @@ public class AutoMineClient implements ClientModInitializer {
     private static boolean homeSentInNether = false;
     private static BlockPos pendingScaffoldPos = null;
     private static BlockPos targetChestPos = null;
+    private static BlockPos targetPortalPos = null;
+    private static BlockPos suggestedHomePos = null;
 
     @Override
     public void onInitializeClient() {
@@ -95,7 +102,11 @@ public class AutoMineClient implements ClientModInitializer {
         enabled = state;
         if (enabled) {
             if (startTimeMs == 0L) startTimeMs = System.currentTimeMillis();
-            stage = Stage.SEALING_LAVA;
+            if (client.world != null && client.world.getRegistryKey() == World.NETHER) {
+                stage = Stage.SEALING_LAVA;
+            } else {
+                stage = Stage.SCANNING_OVERWORLD;
+            }
             stageTicks = 0;
             homeSentInNether = false;
         } else {
@@ -104,7 +115,6 @@ public class AutoMineClient implements ClientModInitializer {
             stage = Stage.IDLE;
             stageTicks = 0;
             pendingScaffoldPos = null;
-            targetChestPos = null;
         }
     }
 
@@ -128,7 +138,7 @@ public class AutoMineClient implements ClientModInitializer {
 
     private static void tickAutoEat(MinecraftClient client) {
         if (!enabled || !autoEat || client.player == null || client.world == null) {
-            stopEating(client);
+            if (eating) stopEating(client);
             return;
         }
         if (swapCooldown > 0) swapCooldown--;
@@ -156,7 +166,9 @@ public class AutoMineClient implements ClientModInitializer {
     }
 
     private static void stopEating(MinecraftClient client) {
-        if (client != null && client.options != null) client.options.useKey.setPressed(false);
+        if (eating && client != null && client.options != null) {
+            client.options.useKey.setPressed(false);
+        }
         if (eating && client != null && client.player != null && previousSlot >= 0 && previousSlot < 9) {
             client.player.getInventory().setSelectedSlot(previousSlot);
         }
@@ -179,7 +191,7 @@ public class AutoMineClient implements ClientModInitializer {
     }
 
     private static void scaffoldUnderFeet(MinecraftClient client) {
-        if (actionCooldown > 0) return;
+        if (actionCooldown > 0 || client.player == null || client.world == null) return;
         BlockPos below = client.player.getBlockPos().down();
         if (pendingScaffoldPos != null) {
             BlockState placed = client.world.getBlockState(pendingScaffoldPos);
@@ -191,10 +203,12 @@ public class AutoMineClient implements ClientModInitializer {
         int blockSlot = findScaffoldBlockSlot(client);
         if (blockSlot == -1) return;
         client.player.getInventory().setSelectedSlot(blockSlot);
-        client.player.jump();
+        if (client.player.isOnGround()) {
+            client.player.jump();
+        }
         if (placeBlockAt(client, below)) {
             pendingScaffoldPos = below;
-            actionCooldown = 4;
+            actionCooldown = 3;
         }
     }
 
@@ -233,6 +247,17 @@ public class AutoMineClient implements ClientModInitializer {
 
         if (client.player == null || client.world == null) return;
 
+        if (autoLogoutLowHp && client.player.getHealth() <= LOGOUT_HEALTH_THRESHOLD) {
+            if (client.player.networkHandler != null && client.player.networkHandler.getConnection() != null) {
+                stopMovement(client);
+                enabled = false;
+                client.player.networkHandler.getConnection().disconnect(
+                        Text.literal("ObsBot: Auto-wylogowanie (<= 2 serca)")
+                );
+                return;
+            }
+        }
+
         tickAutoEat(client);
         if (!enabled) return;
 
@@ -251,7 +276,7 @@ public class AutoMineClient implements ClientModInitializer {
 
         int invObsidian = countObsidianInInventory(client);
         if (autoDepositAt64 && invObsidian >= depositThreshold && stage != Stage.DEPOSITING_CHEST) {
-            BlockPos chest = findNearestBlock(client.world, client.player.getBlockPos(), 10, Blocks.CHEST);
+            BlockPos chest = findNearestBlock(client.world, client.player.getBlockPos(), 14, Blocks.CHEST);
             if (chest != null) {
                 targetChestPos = chest;
                 setStage(Stage.DEPOSITING_CHEST);
@@ -259,7 +284,14 @@ public class AutoMineClient implements ClientModInitializer {
             }
         }
 
+        boolean isNether = client.world.getRegistryKey() == World.NETHER;
+        if (isNether && (stage == Stage.SCANNING_OVERWORLD || stage == Stage.ENTERING_PORTAL)) {
+            setStage(Stage.SEALING_LAVA);
+        }
+
         switch (stage) {
+            case SCANNING_OVERWORLD -> tickScanOverworld(client);
+            case ENTERING_PORTAL -> tickEnterPortal(client);
             case SEALING_LAVA -> tickSealLava(client);
             case MINING_PORTAL -> tickMinePortal(client);
             case COLLECTING_OBSIDIAN -> tickCollectObsidian(client);
@@ -269,19 +301,59 @@ public class AutoMineClient implements ClientModInitializer {
         }
     }
 
+    private void tickScanOverworld(MinecraftClient client) {
+        stopMovement(client);
+        BlockPos playerPos = client.player.getBlockPos();
+
+        targetPortalPos = findNearestBlock(client.world, playerPos, 16, Blocks.NETHER_PORTAL);
+        targetChestPos = findNearestBlock(client.world, playerPos, 16, Blocks.CHEST);
+
+        if (targetChestPos != null) {
+            suggestedHomePos = targetChestPos.add(0, 0, 1);
+        } else if (targetPortalPos != null) {
+            suggestedHomePos = targetPortalPos.add(2, 0, 0);
+        } else {
+            suggestedHomePos = playerPos;
+        }
+
+        if (targetPortalPos != null) {
+            setStage(Stage.ENTERING_PORTAL);
+        }
+    }
+
+    private void tickEnterPortal(MinecraftClient client) {
+        if (targetPortalPos == null || !client.world.getBlockState(targetPortalPos).isOf(Blocks.NETHER_PORTAL)) {
+            targetPortalPos = findNearestBlock(client.world, client.player.getBlockPos(), 16, Blocks.NETHER_PORTAL);
+            if (targetPortalPos == null) {
+                setStage(Stage.SCANNING_OVERWORLD);
+                return;
+            }
+        }
+        lookAt(client, Vec3d.ofCenter(targetPortalPos));
+        double distSq = client.player.squaredDistanceTo(Vec3d.ofCenter(targetPortalPos));
+        if (distSq > 1.2) {
+            client.options.forwardKey.setPressed(true);
+            if (targetPortalPos.getY() > client.player.getBlockPos().getY()) {
+                scaffoldUnderFeet(client);
+            }
+        } else {
+            client.options.forwardKey.setPressed(false);
+        }
+    }
+
     private void tickSealLava(MinecraftClient client) {
         if (!sealLavaNearPortal) {
             setStage(Stage.MINING_PORTAL);
             return;
         }
-        List<BlockPos> lavaSpots = findLavaNearPortal(client.world, client.player.getBlockPos(), 5);
+        List<BlockPos> lavaSpots = findLavaWithinRadius(client.world, client.player.getBlockPos(), lavaSealRadius);
         if (lavaSpots.isEmpty()) {
             setStage(Stage.MINING_PORTAL);
             return;
         }
         for (BlockPos spot : lavaSpots) {
             if (placeBlockAt(client, spot)) {
-                actionCooldown = 3;
+                actionCooldown = 2;
                 return;
             }
         }
@@ -290,13 +362,29 @@ public class AutoMineClient implements ClientModInitializer {
 
     private void tickMinePortal(MinecraftClient client) {
         boolean isNether = client.world.getRegistryKey() == World.NETHER;
-        BlockPos portalObsidian = findNearestBlock(client.world, client.player.getBlockPos(), 5, Blocks.OBSIDIAN);
+        if (!isNether) {
+            client.options.attackKey.setPressed(false);
+            setStage(Stage.SCANNING_OVERWORLD);
+            return;
+        }
 
-        if (portalObsidian == null) {
-            if (isNether && !homeSentInNether) {
-                setStage(Stage.GOING_HOME);
-                return;
+        // Najpierw zamuruj lawę w ustawionym dystansie (1 lub 2 bloki), żeby obsydian nie wpadł do lawy
+        if (sealLavaNearPortal) {
+            List<BlockPos> nearbyLava = findLavaWithinRadius(client.world, client.player.getBlockPos(), lavaSealRadius);
+            if (!nearbyLava.isEmpty()) {
+                client.options.attackKey.setPressed(false);
+                for (BlockPos spot : nearbyLava) {
+                    if (placeBlockAt(client, spot)) {
+                        actionCooldown = 2;
+                        return;
+                    }
+                }
             }
+        }
+
+        BlockPos portalObsidian = findSafePortalObsidian(client.world, client.player.getBlockPos(), 5);
+        if (portalObsidian == null) {
+            client.options.attackKey.setPressed(false);
             setStage(Stage.COLLECTING_OBSIDIAN);
             return;
         }
@@ -316,7 +404,9 @@ public class AutoMineClient implements ClientModInitializer {
         List<ItemEntity> drops = client.world.getEntitiesByClass(
                 ItemEntity.class,
                 new Box(client.player.getBlockPos()).expand(8.0),
-                item -> item.getStack().isOf(Items.OBSIDIAN) && item.isAlive()
+                item -> item.getStack().isOf(Items.OBSIDIAN)
+                        && item.isAlive()
+                        && !isItemNearLava(client.world, item.getBlockPos())
         );
 
         if (drops.isEmpty()) {
@@ -324,7 +414,7 @@ public class AutoMineClient implements ClientModInitializer {
                 setStage(Stage.GOING_HOME);
             } else {
                 round++;
-                setStage(Stage.SEALING_LAVA);
+                setStage(Stage.SCANNING_OVERWORLD);
             }
             return;
         }
@@ -353,18 +443,18 @@ public class AutoMineClient implements ClientModInitializer {
             homeSentInNether = true;
             actionCooldown = 40;
         }
-        if (stageTicks > 100) {
+        if (stageTicks > 80) {
             homeSentInNether = false;
             round++;
-            setStage(Stage.SEALING_LAVA);
+            setStage(Stage.SCANNING_OVERWORLD);
         }
     }
 
     private void tickDepositChest(MinecraftClient client) {
         if (targetChestPos == null || !client.world.getBlockState(targetChestPos).isOf(Blocks.CHEST)) {
-            targetChestPos = findNearestBlock(client.world, client.player.getBlockPos(), 10, Blocks.CHEST);
+            targetChestPos = findNearestBlock(client.world, client.player.getBlockPos(), 14, Blocks.CHEST);
             if (targetChestPos == null) {
-                setStage(Stage.MINING_PORTAL);
+                setStage(Stage.SCANNING_OVERWORLD);
                 return;
             }
         }
@@ -402,26 +492,24 @@ public class AutoMineClient implements ClientModInitializer {
 
         if (countObsidianInInventory(client) < depositThreshold) {
             client.player.closeHandledScreen();
-            targetChestPos = null;
-            setStage(Stage.MINING_PORTAL);
+            setStage(Stage.SCANNING_OVERWORLD);
         }
     }
 
     private void recoverFromStuck(MinecraftClient client) {
         stopMovement(client);
         pendingScaffoldPos = null;
-        targetChestPos = null;
         stageTicks = 0;
 
-        if (stage == Stage.COLLECTING_OBSIDIAN || stage == Stage.MINING_PORTAL) {
-            if (client.world.getRegistryKey() == World.NETHER && !homeSentInNether) {
+        if (client.world.getRegistryKey() == World.NETHER) {
+            scaffoldUnderFeet(client);
+            if (!homeSentInNether) {
                 setStage(Stage.GOING_HOME);
             } else {
-                round++;
-                setStage(Stage.SEALING_LAVA);
+                setStage(Stage.MINING_PORTAL);
             }
         } else {
-            setStage(Stage.MINING_PORTAL);
+            setStage(Stage.SCANNING_OVERWORLD);
         }
     }
 
@@ -487,21 +575,45 @@ public class AutoMineClient implements ClientModInitializer {
         return count;
     }
 
-    private static List<BlockPos> findLavaNearPortal(World world, BlockPos center, int radius) {
+    private static List<BlockPos> findLavaWithinRadius(World world, BlockPos center, int radius) {
+        int r = Math.max(1, Math.min(2, radius));
         List<BlockPos> result = new ArrayList<>();
-        for (BlockPos pos : BlockPos.iterate(center.add(-radius, -2, -radius), center.add(radius, 3, radius))) {
+        for (BlockPos pos : BlockPos.iterate(center.add(-r, -1, -r), center.add(r, 2, r))) {
             if (world.getBlockState(pos).isOf(Blocks.LAVA)) {
-                for (Direction d : Direction.values()) {
-                    BlockPos wallPos = pos.offset(d);
-                    if (world.getBlockState(wallPos).isReplaceable()) {
-                        result.add(wallPos.toImmutable());
-                        break;
-                    }
-                }
+                result.add(pos.toImmutable());
             }
         }
         result.sort(Comparator.comparingDouble(p -> p.getSquaredDistance(center)));
         return result;
+    }
+
+    private static boolean isAdjacentToLava(World world, BlockPos pos) {
+        for (Direction d : Direction.values()) {
+            if (world.getBlockState(pos.offset(d)).isOf(Blocks.LAVA)) {
+                return true;
+            }
+        }
+        return world.getBlockState(pos.down()).isOf(Blocks.LAVA);
+    }
+
+    private static boolean isItemNearLava(World world, BlockPos pos) {
+        if (world.getBlockState(pos).isOf(Blocks.LAVA)) return true;
+        return isAdjacentToLava(world, pos);
+    }
+
+    private static BlockPos findSafePortalObsidian(World world, BlockPos center, int radius) {
+        BlockPos best = null;
+        double bestDist = Double.MAX_VALUE;
+        for (BlockPos pos : BlockPos.iterate(center.add(-radius, -3, -radius), center.add(radius, 3, radius))) {
+            if (world.getBlockState(pos).isOf(Blocks.OBSIDIAN) && !isAdjacentToLava(world, pos)) {
+                double d = pos.getSquaredDistance(center);
+                if (d < bestDist) {
+                    bestDist = d;
+                    best = pos.toImmutable();
+                }
+            }
+        }
+        return best;
     }
 
     private static BlockPos findNearestBlock(World world, BlockPos center, int radius, Block target) {
@@ -519,6 +631,10 @@ public class AutoMineClient implements ClientModInitializer {
         return best;
     }
 
+    private static String fmtPos(BlockPos pos) {
+        return pos == null ? "brak" : pos.getX() + ", " + pos.getY() + ", " + pos.getZ();
+    }
+
     private static long getElapsedSeconds() {
         if (startTimeMs == 0L) return 0L;
         return Math.max(0L, (System.currentTimeMillis() - startTimeMs) / 1000L);
@@ -534,21 +650,24 @@ public class AutoMineClient implements ClientModInitializer {
         MinecraftClient client = MinecraftClient.getInstance();
         if (client == null || client.player == null) return;
 
-        int x = 8, y = 8, w = 198, h = 84;
-        ctx.fill(x, y, x + w, y + h, 0x99101014);
-        ctx.drawItem(OBSIDIAN_ICON, x + 5, y + 4);
-        String statusText = enabled ? "§aObsBot: WŁĄCZONY" : "§cObsBot: WYŁĄCZONY";
-        ctx.drawTextWithShadow(client.textRenderer, statusText, x + 25, y + 8, 0xFFFFFF);
+        int x = 8, y = 8, w = 232, h = 112;
+        ctx.fill(x, y, x + w, y + h, 0xCC101018);
+        ctx.fill(x, y, x + w, y + 1, 0xFF7B3FE4);
+        ctx.drawItem(OBSIDIAN_ICON, x + 6, y + 5);
+        String statusText = enabled ? "§aObsBot PRO: AKTYWNY" : "§cObsBot PRO: STOP";
+        ctx.drawTextWithShadow(client.textRenderer, statusText, x + 26, y + 9, 0xFFFFFF);
 
         long mins = getElapsedSeconds() / 60;
         long secs = getElapsedSeconds() % 60;
         String timeStr = String.format("%02d:%02d", mins, secs);
 
-        ctx.drawTextWithShadow(client.textRenderer, "Etap: §f" + stage.label, x + 6, y + 22, 0xD0D0D0);
-        ctx.drawTextWithShadow(client.textRenderer, "Runda: §f" + round + "   §7Obsydian: §d" + collectedObsidian, x + 6, y + 34, 0xD0D0D0);
-        ctx.drawTextWithShadow(client.textRenderer, "Czas: §f" + timeStr + "   §7Tempo: §f" + getRatePerHour() + " / godz.", x + 6, y + 46, 0xD0D0D0);
-        ctx.drawTextWithShadow(client.textRenderer, "Home: §e" + homeCommand + "   §7Skrzynia: §f" + depositThreshold, x + 6, y + 58, 0xD0D0D0);
-        ctx.drawTextWithShadow(client.textRenderer, "AutoEat: " + (autoEat ? "§aON" : "§cOFF") + "   §7Lawa: " + (sealLavaNearPortal ? "§aON" : "§cOFF"), x + 6, y + 70, 0xD0D0D0);
+        ctx.drawTextWithShadow(client.textRenderer, "Etap: §f" + stage.label, x + 6, y + 24, 0xD0D0D0);
+        ctx.drawTextWithShadow(client.textRenderer, "Runda: §f" + round + "  §7Obs: §d" + collectedObsidian + " (" + getRatePerHour() + "/h)", x + 6, y + 36, 0xD0D0D0);
+        ctx.drawTextWithShadow(client.textRenderer, "Czas: §f" + timeStr + "  §7HP log: " + (autoLogoutLowHp ? "§a<=2♡" : "§cOFF"), x + 6, y + 48, 0xD0D0D0);
+        ctx.drawTextWithShadow(client.textRenderer, "Ustaw /home tutaj: §e" + fmtPos(suggestedHomePos), x + 6, y + 62, 0xD0D0D0);
+        ctx.drawTextWithShadow(client.textRenderer, "Portal: §b" + fmtPos(targetPortalPos), x + 6, y + 74, 0xD0D0D0);
+        ctx.drawTextWithShadow(client.textRenderer, "Skrzynia: §6" + fmtPos(targetChestPos), x + 6, y + 86, 0xD0D0D0);
+        ctx.drawTextWithShadow(client.textRenderer, "AutoEat: " + (autoEat ? "§aON" : "§cOFF") + "  §7Lawa: " + (sealLavaNearPortal ? "§a" + lavaSealRadius + "b" : "§cOFF"), x + 6, y + 98, 0xD0D0D0);
     }
 
     public static class ObsBotScreen extends Screen {
@@ -556,64 +675,82 @@ public class AutoMineClient implements ClientModInitializer {
         private TextFieldWidget homeField;
 
         public ObsBotScreen(Screen parent) {
-            super(Text.literal("ObsBot 1.21.11"));
+            super(Text.literal("ObsBot PRO 1.21.11"));
             this.parent = parent;
         }
 
         @Override
         protected void init() {
             int cx = this.width / 2;
-            int top = this.height / 2 - 75;
+            int top = this.height / 2 - 110;
 
-            homeField = new TextFieldWidget(this.textRenderer, cx - 100, top + 20, 200, 20, Text.literal("/home"));
+            homeField = new TextFieldWidget(this.textRenderer, cx - 130, top + 28, 260, 20, Text.literal("/home"));
             homeField.setText(homeCommand);
             homeField.setChangedListener(val -> homeCommand = val);
             this.addDrawableChild(homeField);
 
             this.addDrawableChild(ButtonWidget.builder(
-                    Text.literal("Bot: " + (enabled ? "WŁĄCZONY" : "WYŁĄCZONY")),
+                    Text.literal("Start / Stop bota: " + (enabled ? "§aWŁĄCZONY" : "§cWYŁĄCZONY")),
                     btn -> {
                         setEnabled(this.client, !enabled);
-                        btn.setMessage(Text.literal("Bot: " + (enabled ? "WŁĄCZONY" : "WYŁĄCZONY")));
+                        btn.setMessage(Text.literal("Start / Stop bota: " + (enabled ? "§aWŁĄCZONY" : "§cWYŁĄCZONY")));
                     }
-            ).dimensions(cx - 100, top + 48, 200, 20).build());
+            ).dimensions(cx - 130, top + 56, 260, 20).build());
 
             this.addDrawableChild(ButtonWidget.builder(
-                    Text.literal("Auto-Eat (steki): " + (autoEat ? "ON" : "OFF")),
+                    Text.literal("Auto-Eat (nie blokuje ręcznego): " + (autoEat ? "§aON" : "§cOFF")),
                     btn -> {
                         autoEat = !autoEat;
-                        btn.setMessage(Text.literal("Auto-Eat (steki): " + (autoEat ? "ON" : "OFF")));
+                        btn.setMessage(Text.literal("Auto-Eat (nie blokuje ręcznego): " + (autoEat ? "§aON" : "§cOFF")));
                     }
-            ).dimensions(cx - 100, top + 72, 200, 20).build());
+            ).dimensions(cx - 130, top + 80, 260, 20).build());
 
             this.addDrawableChild(ButtonWidget.builder(
-                    Text.literal("Muruj lawę przy portalu: " + (sealLavaNearPortal ? "ON" : "OFF")),
+                    Text.literal("Muruj lawę: " + (sealLavaNearPortal ? "§a" + lavaSealRadius + " blok(i)" : "§cOFF")),
                     btn -> {
-                        sealLavaNearPortal = !sealLavaNearPortal;
-                        btn.setMessage(Text.literal("Muruj lawę przy portalu: " + (sealLavaNearPortal ? "ON" : "OFF")));
+                        if (!sealLavaNearPortal) {
+                            sealLavaNearPortal = true;
+                            lavaSealRadius = 1;
+                        } else if (lavaSealRadius == 1) {
+                            lavaSealRadius = 2;
+                        } else {
+                            sealLavaNearPortal = false;
+                        }
+                        btn.setMessage(Text.literal("Muruj lawę: " + (sealLavaNearPortal ? "§a" + lavaSealRadius + " blok(i)" : "§cOFF")));
                     }
-            ).dimensions(cx - 100, top + 96, 200, 20).build());
+            ).dimensions(cx - 130, top + 104, 260, 20).build());
 
             this.addDrawableChild(ButtonWidget.builder(
-                    Text.literal("Skrzynia przy 64 obsydianu: " + (autoDepositAt64 ? "ON" : "OFF")),
+                    Text.literal("Odkładaj do skrzyni przy 64: " + (autoDepositAt64 ? "§aON" : "§cOFF")),
                     btn -> {
                         autoDepositAt64 = !autoDepositAt64;
-                        btn.setMessage(Text.literal("Skrzynia przy 64 obsydianu: " + (autoDepositAt64 ? "ON" : "OFF")));
+                        btn.setMessage(Text.literal("Odkładaj do skrzyni przy 64: " + (autoDepositAt64 ? "§aON" : "§cOFF")));
                     }
-            ).dimensions(cx - 100, top + 120, 200, 20).build());
+            ).dimensions(cx - 130, top + 128, 260, 20).build());
+
+            this.addDrawableChild(ButtonWidget.builder(
+                    Text.literal("Wyloguj poniżej 2 serc: " + (autoLogoutLowHp ? "§aON" : "§cOFF")),
+                    btn -> {
+                        autoLogoutLowHp = !autoLogoutLowHp;
+                        btn.setMessage(Text.literal("Wyloguj poniżej 2 serc: " + (autoLogoutLowHp ? "§aON" : "§cOFF")));
+                    }
+            ).dimensions(cx - 130, top + 152, 260, 20).build());
 
             this.addDrawableChild(ButtonWidget.builder(Text.literal("Zamknij"), btn -> this.close())
-                    .dimensions(cx - 100, top + 148, 200, 20).build());
+                    .dimensions(cx - 130, top + 188, 260, 20).build());
         }
 
         @Override
         public void render(DrawContext ctx, int mouseX, int mouseY, float delta) {
-            super.render(ctx, mouseX, mouseY, delta);
             int cx = this.width / 2;
-            int top = this.height / 2 - 75;
-            ctx.drawItem(OBSIDIAN_ICON, cx - 122, top - 2);
-            ctx.drawCenteredTextWithShadow(this.textRenderer, this.title, cx, top + 2, 0xFFFFFF);
-            ctx.drawTextWithShadow(this.textRenderer, "Komenda /home:", cx - 100, top + 10, 0xCCCCCC);
+            int top = this.height / 2 - 110;
+            ctx.fill(cx - 145, top - 16, cx + 145, top + 220, 0xCC12121A);
+            ctx.fill(cx - 145, top - 16, cx + 145, top - 14, 0xFF7B3FE4);
+            super.render(ctx, mouseX, mouseY, delta);
+            ctx.drawItem(OBSIDIAN_ICON, cx - 130, top - 8);
+            ctx.drawCenteredTextWithShadow(this.textRenderer, this.title, cx, top - 4, 0xFFFFFF);
+            ctx.drawTextWithShadow(this.textRenderer, "Komenda /home:", cx - 130, top + 16, 0xCCCCCC);
+            ctx.drawTextWithShadow(this.textRenderer, "Miejsce /home: §e" + fmtPos(suggestedHomePos), cx - 130, top + 174, 0xCCCCCC);
         }
 
         @Override
