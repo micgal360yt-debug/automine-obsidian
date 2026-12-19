@@ -18,6 +18,8 @@ import net.minecraft.screen.slot.Slot;
 import net.minecraft.screen.slot.SlotActionType;
 import net.minecraft.text.Text;
 import net.minecraft.util.Hand;
+import net.minecraft.util.hit.BlockHitResult;
+import net.minecraft.util.hit.HitResult;
 import net.minecraft.util.math.BlockPos;
 import net.minecraft.util.math.Direction;
 import net.minecraft.util.math.MathHelper;
@@ -36,6 +38,8 @@ public class AutoMineClient implements ClientModInitializer {
     private static int repairTimerTicks = 0;
     private static String statusText = "Wyłączony";
     private static String portalStatus = "Nie wykryto";
+    private static BlockPos currentTarget = null;
+    private static int miningTicks = 0;
 
     private enum State { INITIAL_DROP, FIND_PORTAL, ENTER_PORTAL, MINE_NETHER, COLLECT, SEND_HOME, CLICK_HOME, DROP_HOPPERS }
     private static State currentState = State.INITIAL_DROP;
@@ -65,11 +69,15 @@ public class AutoMineClient implements ClientModInitializer {
         enabled = state;
         currentState = State.INITIAL_DROP;
         stateTicks = 0;
-        if (client.options != null) client.options.forwardKey.setPressed(false);
+        currentTarget = null;
+        miningTicks = 0;
+        if (client.options != null) {
+            client.options.forwardKey.setPressed(false);
+            client.options.attackKey.setPressed(false);
+        }
         statusText = enabled ? "Szukanie portalu" : "Wyłączony";
         if (client.player != null) client.player.sendMessage(Text.literal("§6[ObsBot] §fStatus: " + (enabled ? "§aWłączony" : "§cWyłączony")), true);
     }
-
     private void runBotLogic(MinecraftClient client) {
         stateTicks++;
         int obsCount = countObsidian(client);
@@ -92,29 +100,61 @@ public class AutoMineClient implements ClientModInitializer {
                 }
             }
             case ENTER_PORTAL -> {
-                if (client.world.getRegistryKey() == World.NETHER) { client.options.forwardKey.setPressed(false); setState(State.MINE_NETHER); return; }
+                if (client.world.getRegistryKey() == World.NETHER) {
+                    client.options.forwardKey.setPressed(false);
+                    currentTarget = null;
+                    setState(State.MINE_NETHER);
+                    return;
+                }
                 BlockPos portal = findNearestBlock(client, Blocks.NETHER_PORTAL, 16);
                 if (portal != null) { lookAt(client, Vec3d.ofCenter(portal)); client.options.forwardKey.setPressed(true); }
                 else if (stateTicks > 100) { client.options.forwardKey.setPressed(false); setState(State.FIND_PORTAL); }
             }
             case MINE_NETHER -> {
                 statusText = "Kopanie (" + (obsCount / 64) + "/" + targetStacks + " st.)";
-                if (obsCount >= targetStacks * 64) { client.options.forwardKey.setPressed(false); setState(State.SEND_HOME); return; }
-                if (client.world.getRegistryKey() != World.NETHER) { client.options.forwardKey.setPressed(false); setState(State.FIND_PORTAL); return; }
-                BlockPos obs = findNearestBlock(client, Blocks.OBSIDIAN, 5);
-                if (obs != null) {
-                    selectPickaxe(client);
-                    lookAt(client, Vec3d.ofCenter(obs));
-                    client.interactionManager.updateBlockBreakingProgress(obs, Direction.UP);
-                    client.player.swingHand(Hand.MAIN_HAND);
+                if (obsCount >= targetStacks * 64) { stopMining(client); setState(State.SEND_HOME); return; }
+                if (client.world.getRegistryKey() != World.NETHER) { stopMining(client); setState(State.FIND_PORTAL); return; }
+
+                // Czeka 10 ticków (0.5s) po załadowaniu Netheru na zaktualizowanie bloków portalu
+                if (stateTicks < 10) return;
+
+                if (currentTarget == null || !client.world.getBlockState(currentTarget).isOf(Blocks.OBSIDIAN) || miningTicks > 120) {
+                    currentTarget = findBestObsidian(client, 6);
+                    miningTicks = 0;
+                    if (client.interactionManager != null) client.interactionManager.cancelBlockBreaking();
+                }
+
+                if (currentTarget != null) {
+                    double distSq = Vec3d.ofCenter(currentTarget).squaredDistanceTo(client.player.getEyePos());
+                    if (distSq > 20.25) { // > 4.5 kratki: podejdź bliżej
+                        client.options.attackKey.setPressed(false);
+                        lookAt(client, Vec3d.ofCenter(currentTarget));
+                        client.options.forwardKey.setPressed(true);
+                    } else {
+                        client.options.forwardKey.setPressed(false);
+                        selectPickaxe(client);
+                        lookAt(client, Vec3d.ofCenter(currentTarget));
+                        Direction side = Direction.UP;
+                        if (client.crosshairTarget instanceof BlockHitResult bhr && bhr.getType() == HitResult.Type.BLOCK) side = bhr.getSide();
+                        client.options.attackKey.setPressed(true);
+                        client.interactionManager.updateBlockBreakingProgress(currentTarget, side);
+                        client.player.swingHand(Hand.MAIN_HAND);
+                        miningTicks++;
+                    }
                 } else {
-                    BlockPos far = findNearestBlock(client, Blocks.OBSIDIAN, 12);
-                    if (far != null) { lookAt(client, Vec3d.ofCenter(far)); client.options.forwardKey.setPressed(true); }
-                    else { client.options.forwardKey.setPressed(false); setState(State.COLLECT); }
+                    BlockPos far = findNearestBlock(client, Blocks.OBSIDIAN, 14);
+                    if (far != null) {
+                        client.options.attackKey.setPressed(false);
+                        lookAt(client, Vec3d.ofCenter(far));
+                        client.options.forwardKey.setPressed(true);
+                    } else {
+                        stopMining(client);
+                        setState(State.COLLECT);
+                    }
                 }
             }
-            case COLLECT -> { statusText = "Zbieranie dropu"; if (stateTicks >= 30) setState(State.SEND_HOME); }
-            case SEND_HOME -> { statusText = "Komenda /home"; client.options.forwardKey.setPressed(false); client.player.networkHandler.sendChatCommand("home"); setState(State.CLICK_HOME); }
+            case COLLECT -> { statusText = "Zbieranie dropu"; if (stateTicks >= 35) setState(State.SEND_HOME); }
+            case SEND_HOME -> { statusText = "Komenda /home"; stopMining(client); client.player.networkHandler.sendChatCommand("home"); setState(State.CLICK_HOME); }
             case CLICK_HOME -> {
                 if (client.currentScreen instanceof HandledScreen<?> screen) {
                     for (Slot slot : screen.getScreenHandler().slots) {
@@ -139,6 +179,13 @@ public class AutoMineClient implements ClientModInitializer {
         }
     }
 
+    private void stopMining(MinecraftClient client) {
+        client.options.forwardKey.setPressed(false);
+        client.options.attackKey.setPressed(false);
+        currentTarget = null;
+        miningTicks = 0;
+    }
+
     private void dropObsidianStep(MinecraftClient client) {
         if (client.currentScreen != null) { client.player.closeHandledScreen(); return; }
         client.player.setPitch(90.0f);
@@ -158,6 +205,20 @@ public class AutoMineClient implements ClientModInitializer {
 
     private void selectPickaxe(MinecraftClient client) {
         for (int i = 0; i < 9; i++) { ItemStack s = client.player.getInventory().getStack(i); if (s.isOf(Items.NETHERITE_PICKAXE) || s.isOf(Items.DIAMOND_PICKAXE)) { client.player.getInventory().setSelectedSlot(i); return; } }
+    }
+
+    private static BlockPos findBestObsidian(MinecraftClient client, int r) {
+        Vec3d eyes = client.player.getEyePos();
+        BlockPos p = client.player.getBlockPos(), best = null;
+        double min = Double.MAX_VALUE;
+        for (int x = -r; x <= r; x++) for (int y = -r; y <= r; y++) for (int z = -r; z <= r; z++) {
+            BlockPos pos = p.add(x, y, z);
+            if (client.world.getBlockState(pos).isOf(Blocks.OBSIDIAN)) {
+                double d = Vec3d.ofCenter(pos).squaredDistanceTo(eyes);
+                if (d < min) { min = d; best = pos; }
+            }
+        }
+        return best;
     }
 
     private static BlockPos findNearestBlock(MinecraftClient client, Block target, int r) {
@@ -192,35 +253,3 @@ public class AutoMineClient implements ClientModInitializer {
                     portalStatus = (p != null) ? "OK (" + p.getX() + "," + p.getZ() + ")" : "Brak w pobliżu";
                 }
             }).dimensions(cx - 125, top + 56, 122, 20).build());
-            this.addDrawableChild(ButtonWidget.builder(Text.literal("Wyzeruj licznik"), b -> repairTimerTicks = 0).dimensions(cx + 3, top + 56, 122, 20).build());
-
-            this.addDrawableChild(ButtonWidget.builder(Text.literal(targetStacks + " stacków"), b -> { targetStacks = (targetStacks % 36) + 1; b.setMessage(Text.literal(targetStacks + " stacków")); }).dimensions(cx + 50, top + 92, 75, 18).build());
-            this.addDrawableChild(ButtonWidget.builder(Text.literal(waitAfterHomeSec + " s"), b -> { waitAfterHomeSec = (waitAfterHomeSec % 10) + 1; b.setMessage(Text.literal(waitAfterHomeSec + " s")); }).dimensions(cx + 75, top + 115, 50, 18).build());
-            this.addDrawableChild(ButtonWidget.builder(Text.literal(autoRepair ? "§aTAK" : "§cNIE"), b -> { autoRepair = !autoRepair; b.setMessage(Text.literal(autoRepair ? "§aTAK" : "§cNIE")); }).dimensions(cx + 75, top + 138, 50, 18).build());
-            this.addDrawableChild(ButtonWidget.builder(Text.literal(repairMinutes + " min"), b -> { repairMinutes = (repairMinutes >= 30) ? 5 : repairMinutes + 5; b.setMessage(Text.literal(repairMinutes + " min")); }).dimensions(cx + 65, top + 161, 60, 18).build());
-        }
-
-        @Override
-        public void render(DrawContext ctx, int mx, int my, float delta) {
-            int cx = this.width / 2, top = this.height / 2 - 115;
-            ctx.fill(cx - 138, top - 6, cx + 138, top + 235, 0xCC121417);
-            ctx.drawTextWithShadow(this.textRenderer, "§f§lObsBot", cx - 125, top + 10, 0xFFFFFF);
-            ctx.drawTextWithShadow(this.textRenderer, enabled ? "§a● Włączony" : "§7● Wyłączony", cx + 52, top + 10, 0xFFFFFF);
-
-            ctx.drawTextWithShadow(this.textRenderer, "§7Wyrzucanie na leje", cx - 125, top + 97, 0xCCCCCC);
-            ctx.drawTextWithShadow(this.textRenderer, "§7Czekanie po /home", cx - 125, top + 120, 0xCCCCCC);
-            ctx.drawTextWithShadow(this.textRenderer, "§7Naprawiaj kilof (/repairall)", cx - 125, top + 143, 0xCCCCCC);
-            ctx.drawTextWithShadow(this.textRenderer, "§7Naprawiaj co", cx - 125, top + 166, 0xCCCCCC);
-
-            boolean hasPick = false;
-            if (this.client != null && this.client.player != null) {
-                ItemStack s1 = this.client.player.getInventory().getStack(0);
-                hasPick = s1.isOf(Items.DIAMOND_PICKAXE) || s1.isOf(Items.NETHERITE_PICKAXE);
-            }
-            ctx.drawTextWithShadow(this.textRenderer, hasPick ? "§aKilof w slocie 1: OK" : "§cWłóż diamentowy/netherytowy kilof do slotu 1!", cx - 125, top + 190, 0xFFFFFF);
-            ctx.drawTextWithShadow(this.textRenderer, "§aPortal: §f" + portalStatus, cx - 125, top + 203, 0xFFFFFF);
-            ctx.drawTextWithShadow(this.textRenderer, "§7Etap: §f" + statusText + "  §8|  §7J stop", cx - 125, top + 216, 0xAAAAAA);
-            super.render(ctx, mx, my, delta);
-        }
-    }
-}
