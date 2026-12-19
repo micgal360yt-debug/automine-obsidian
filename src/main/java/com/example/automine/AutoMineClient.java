@@ -35,25 +35,31 @@ public class AutoMineClient implements ClientModInitializer {
     private static final int REPAIR_INTERVAL_TICKS = 20 * 60 * 20;
 
     private enum State {
-        FIND_PORTAL_OVERWORLD, ENTER_PORTAL, MINE_NETHER_PORTAL,
-        COLLECT_DROPS, SEND_HOME_CMD, CLICK_HOME_GUI, DROP_OBSIDIAN
+        INITIAL_DROP_ON_HOPPERS,
+        FIND_PORTAL_OVERWORLD,
+        ENTER_PORTAL,
+        MINE_NETHER_PORTAL,
+        COLLECT_DROPS,
+        SEND_HOME_CMD,
+        CLICK_HOME_GUI,
+        DROP_OBSIDIAN
     }
 
-    private static State currentState = State.FIND_PORTAL_OVERWORLD;
+    private static State currentState = State.INITIAL_DROP_ON_HOPPERS;
     private static int stateTicks = 0;
 
     @Override
     public void onInitializeClient() {
         toggleKey = KeyBindingHelper.registerKeyBinding(new KeyBinding(
-                "key.automine.toggle", InputUtil.Type.KEYSYM, GLFW.GLFW_KEY_R, "category.automine"));
+                "key.automine.toggle", InputUtil.Type.KEYSYM, GLFW.GLFW_KEY_R, KeyBinding.Category.MISC));
         guiKey = KeyBindingHelper.registerKeyBinding(new KeyBinding(
-                "key.automine.gui", InputUtil.Type.KEYSYM, GLFW.GLFW_KEY_RIGHT_SHIFT, "category.automine"));
+                "key.automine.gui", InputUtil.Type.KEYSYM, GLFW.GLFW_KEY_RIGHT_SHIFT, KeyBinding.Category.MISC));
 
         ClientTickEvents.END_CLIENT_TICK.register(client -> {
             if (client.player == null || client.world == null) return;
             while (toggleKey.wasPressed()) {
                 enabled = !enabled;
-                currentState = State.FIND_PORTAL_OVERWORLD;
+                currentState = State.INITIAL_DROP_ON_HOPPERS;
                 stateTicks = 0;
                 client.options.forwardKey.setPressed(false);
                 client.player.sendMessage(Text.literal("§6[AutoMine] §fStatus: " + (enabled ? "§aWŁĄCZONY" : "§cWYŁĄCZONY")), true);
@@ -69,6 +75,7 @@ public class AutoMineClient implements ClientModInitializer {
             runBotLogic(client);
         });
     }
+
     private void runBotLogic(MinecraftClient client) {
         stateTicks++;
         int obsidianCount = 0;
@@ -78,6 +85,13 @@ public class AutoMineClient implements ClientModInitializer {
         }
 
         switch (currentState) {
+            case INITIAL_DROP_ON_HOPPERS -> {
+                if (obsidianCount > 0 && client.world.getRegistryKey() != World.NETHER) {
+                    dropObsidianStep(client);
+                } else {
+                    setState(State.FIND_PORTAL_OVERWORLD);
+                }
+            }
             case FIND_PORTAL_OVERWORLD -> {
                 if (obsidianCount >= targetStacks * 64) { setState(State.SEND_HOME_CMD); return; }
                 if (client.world.getRegistryKey() == World.NETHER) { setState(State.MINE_NETHER_PORTAL); return; }
@@ -160,22 +174,32 @@ public class AutoMineClient implements ClientModInitializer {
             }
             case DROP_OBSIDIAN -> {
                 if (stateTicks < 20) return;
-                if (client.currentScreen != null) { client.player.closeHandledScreen(); return; }
-                client.player.setPitch(90.0f);
-                for (int i = 0; i < 9; i++) {
-                    if (client.player.getInventory().getStack(i).isOf(Items.OBSIDIAN)) {
-                        client.player.getInventory().setSelectedSlot(i);
-                        client.player.dropSelectedItem(true);
-                        return;
-                    }
+                if (obsidianCount > 0) {
+                    dropObsidianStep(client);
+                } else {
+                    setState(State.FIND_PORTAL_OVERWORLD);
                 }
-                for (int i = 9; i < 36; i++) {
-                    if (client.player.getInventory().getStack(i).isOf(Items.OBSIDIAN)) {
-                        client.interactionManager.clickSlot(client.player.playerScreenHandler.syncId, i, 0, SlotActionType.THROW, client.player);
-                        return;
-                    }
-                }
-                setState(State.FIND_PORTAL_OVERWORLD);
+            }
+        }
+    }
+
+    private void dropObsidianStep(MinecraftClient client) {
+        if (client.currentScreen != null) {
+            client.player.closeHandledScreen();
+            return;
+        }
+        client.player.setPitch(90.0f);
+        for (int i = 0; i < 9; i++) {
+            if (client.player.getInventory().getStack(i).isOf(Items.OBSIDIAN)) {
+                client.player.getInventory().setSelectedSlot(i);
+                client.player.dropSelectedItem(true);
+                return;
+            }
+        }
+        for (int i = 9; i < 36; i++) {
+            if (client.player.getInventory().getStack(i).isOf(Items.OBSIDIAN)) {
+                client.interactionManager.clickSlot(client.player.playerScreenHandler.syncId, i, 1, SlotActionType.THROW, client.player);
+                return;
             }
         }
     }
@@ -201,27 +225,3 @@ public class AutoMineClient implements ClientModInitializer {
     }
 
     private void lookAt(MinecraftClient client, Vec3d target) {
-        Vec3d eyes = client.player.getEyePos();
-        double dx = target.x - eyes.x, dy = target.y - eyes.y, dz = target.z - eyes.z;
-        client.player.setYaw((float) (MathHelper.atan2(dz, dx) * (180.0 / Math.PI)) - 90.0f);
-        client.player.setPitch((float) (-(MathHelper.atan2(dy, Math.sqrt(dx * dx + dz * dz)) * (180.0 / Math.PI))));
-    }
-
-    public static class AutoMineConfigScreen extends Screen {
-        protected AutoMineConfigScreen() { super(Text.literal("Ustawienia AutoMine")); }
-        @Override
-        protected void init() {
-            int cx = this.width / 2, cy = this.height / 2;
-            this.addDrawableChild(ButtonWidget.builder(Text.literal("-1 Stak"), b -> { if (targetStacks > 1) targetStacks--; }).dimensions(cx - 110, cy - 10, 60, 20).build());
-            this.addDrawableChild(ButtonWidget.builder(Text.literal("+1 Stak"), b -> { if (targetStacks < 36) targetStacks++; }).dimensions(cx + 50, cy - 10, 60, 20).build());
-            this.addDrawableChild(ButtonWidget.builder(Text.literal("Zamknij"), b -> this.close()).dimensions(cx - 50, cy + 30, 100, 20).build());
-        }
-        @Override
-        public void render(DrawContext context, int mouseX, int mouseY, float delta) {
-            super.render(context, mouseX, mouseY, delta);
-            context.drawCenteredTextWithShadow(this.textRenderer, "§6AutoMine - Konfiguracja", this.width / 2, this.height / 2 - 45, 0xFFFFFF);
-            context.drawCenteredTextWithShadow(this.textRenderer, "Wyrzucaj co: §a" + targetStacks + " stak(ów)", this.width / 2, this.height / 2 - 5, 0xFFFFFF);
-        }
-    }
-}
- 
