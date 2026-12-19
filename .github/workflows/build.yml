@@ -1,22 +1,33 @@
 name: Build Fabric Mod
-on: [push, workflow_dispatch]
+
+on:
+  push:
+    branches: [ main ]
+  workflow_dispatch:
+
 jobs:
   build:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - name: Fix KeyBinding Category for 1.21.11
-        run: |
-          sed -i 's/"category.automine"/KeyBinding.Category.MISC/g' src/main/java/com/example/automine/AutoMineClient.java
-      - uses: actions/setup-java@v4
+
+      - name: Set up JDK 21
+        uses: actions/setup-java@v4
         with:
           java-version: '21'
           distribution: 'temurin'
-      - uses: gradle/actions/setup-gradle@v4
+          cache: 'gradle'
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: '9.2.0'
-      - run: gradle build
-      - uses: actions/upload-artifact@v4
+
+      - name: Build with Gradle
+        run: gradle build
+
+      - name: Upload Mod JAR
+        uses: actions/upload-artifact@v4
         with:
-          name: automine-obsidian-v2
+          name: obsbot-1.21.11
           path: build/libs/*.jar
