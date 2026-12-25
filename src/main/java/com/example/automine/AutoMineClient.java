@@ -51,7 +51,7 @@ public class AutoMineClient implements ClientModInitializer {
                 "key.leafminer.toggle",
                 InputUtil.Type.KEYSYM,
                 GLFW.GLFW_KEY_K,
-                "category.leafminer"
+                KeyBinding.Category.MISC
         ));
 
         ClientTickEvents.END_CLIENT_TICK.register(this::onTick);
@@ -187,7 +187,7 @@ public class AutoMineClient implements ClientModInitializer {
         }
         for (int i = 0; i < 9; i++) {
             if (client.player.getInventory().getStack(i).getItem() instanceof HoeItem) {
-                client.player.getInventory().selectedSlot = i;
+                client.player.getInventory().setSelectedSlot(i);
                 return true;
             }
         }
