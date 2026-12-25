@@ -1,4 +1,4 @@
-package com.example.automine; // <-- ZOSTAW SWOJĄ ORYGINALNĄ NAZWĘ PAKIETU Z GÓRY PLIKU
+package com.example.automine;
 
 import net.fabricmc.api.ClientModInitializer;
 import net.fabricmc.fabric.api.client.event.lifecycle.v1.ClientTickEvents;
@@ -181,4 +181,91 @@ public class AutoMineClient implements ClientModInitializer {
         return true;
     }
 
-    private boolean selectHoe(MinecraftClient
+    private boolean selectHoe(MinecraftClient client) {
+        if (client.player.getMainHandStack().getItem() instanceof HoeItem) {
+            return true;
+        }
+        for (int i = 0; i < 9; i++) {
+            if (client.player.getInventory().getStack(i).getItem() instanceof HoeItem) {
+                client.player.getInventory().selectedSlot = i;
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private boolean isValidLeaf(MinecraftClient client, BlockPos pos) {
+        if (client.player.getEyePos().distanceTo(Vec3d.ofCenter(pos)) > MAX_REACH) {
+            return false;
+        }
+        Block block = client.world.getBlockState(pos).getBlock();
+        return block == Blocks.OAK_LEAVES || block == Blocks.DARK_OAK_LEAVES;
+    }
+
+    private BlockPos findNearestLeaf(MinecraftClient client) {
+        BlockPos playerPos = client.player.getBlockPos();
+        Vec3d eyePos = client.player.getEyePos();
+        BlockPos bestPos = null;
+        double bestDist = Double.MAX_VALUE;
+        int r = (int) Math.ceil(MAX_REACH);
+
+        for (int x = -r; x <= r; x++) {
+            for (int y = -r; y <= r; y++) {
+                for (int z = -r; z <= r; z++) {
+                    BlockPos pos = playerPos.add(x, y, z);
+                    Block block = client.world.getBlockState(pos).getBlock();
+                    if (block == Blocks.OAK_LEAVES || block == Blocks.DARK_OAK_LEAVES) {
+                        double dist = eyePos.distanceTo(Vec3d.ofCenter(pos));
+                        if (dist <= MAX_REACH && dist < bestDist) {
+                            bestDist = dist;
+                            bestPos = pos;
+                        }
+                    }
+                }
+            }
+        }
+        return bestPos;
+    }
+
+    private boolean rotateSmoothlyTowards(MinecraftClient client, Vec3d target) {
+        Vec3d eyePos = client.player.getEyePos();
+        double dx = target.x - eyePos.x;
+        double dy = target.y - eyePos.y;
+        double dz = target.z - eyePos.z;
+        double distXZ = Math.sqrt(dx * dx + dz * dz);
+
+        float targetYaw = (float) (Math.toDegrees(Math.atan2(dz, dx)) - 90.0);
+        float targetPitch = (float) -Math.toDegrees(Math.atan2(dy, distXZ));
+
+        targetYaw += (random.nextFloat() - 0.5f) * 1.2f;
+        targetPitch += (random.nextFloat() - 0.5f) * 1.2f;
+
+        float currentYaw = client.player.getYaw();
+        float currentPitch = client.player.getPitch();
+
+        float diffYaw = MathHelper.wrapDegrees(targetYaw - currentYaw);
+        float diffPitch = targetPitch - currentPitch;
+
+        float maxStep = 12.0f + random.nextFloat() * 6.0f;
+        float stepYaw = MathHelper.clamp(diffYaw, -maxStep, maxStep);
+        float stepPitch = MathHelper.clamp(diffPitch, -maxStep, maxStep);
+
+        client.player.setYaw(currentYaw + stepYaw);
+        client.player.setPitch(MathHelper.clamp(currentPitch + stepPitch, -90.0f, 90.0f));
+
+        return Math.abs(diffYaw) < 10.0f && Math.abs(diffPitch) < 10.0f;
+    }
+
+    private Direction getClosestSide(MinecraftClient client, BlockPos pos) {
+        Vec3d eye = client.player.getEyePos();
+        Vec3d center = Vec3d.ofCenter(pos);
+        Vec3d diff = eye.subtract(center);
+        return Direction.getFacing(diff.x, diff.y, diff.z);
+    }
+
+    private void sendCommand(MinecraftClient client, String command) {
+        if (client.player.networkHandler != null) {
+            client.player.networkHandler.sendChatCommand(command);
+        }
+    }
+}
