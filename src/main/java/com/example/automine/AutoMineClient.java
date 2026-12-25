@@ -1,178 +1,184 @@
-package com.example.automine;
+package com.example.automine; // <-- ZOSTAW SWOJĄ ORYGINALNĄ NAZWĘ PAKIETU Z GÓRY PLIKU
 
 import net.fabricmc.api.ClientModInitializer;
 import net.fabricmc.fabric.api.client.event.lifecycle.v1.ClientTickEvents;
 import net.fabricmc.fabric.api.client.keybinding.v1.KeyBindingHelper;
-import net.fabricmc.fabric.api.client.rendering.v1.HudRenderCallback;
 import net.minecraft.block.Block;
-import net.minecraft.block.BlockState;
 import net.minecraft.block.Blocks;
 import net.minecraft.client.MinecraftClient;
-import net.minecraft.client.gui.DrawContext;
-import net.minecraft.client.gui.screen.Screen;
-import net.minecraft.client.gui.widget.ButtonWidget;
-import net.minecraft.client.gui.widget.TextFieldWidget;
+import net.minecraft.client.gui.screen.ingame.GenericContainerScreen;
 import net.minecraft.client.option.KeyBinding;
 import net.minecraft.client.util.InputUtil;
-import net.minecraft.entity.ItemEntity;
-import net.minecraft.entity.player.PlayerEntity;
-import net.minecraft.entity.player.PlayerInventory;
-import net.minecraft.item.BlockItem;
+import net.minecraft.item.HoeItem;
+import net.minecraft.item.Item;
 import net.minecraft.item.ItemStack;
 import net.minecraft.item.Items;
-import net.minecraft.registry.RegistryKey;
 import net.minecraft.screen.GenericContainerScreenHandler;
 import net.minecraft.screen.slot.SlotActionType;
 import net.minecraft.text.Text;
-import net.minecraft.util.ActionResult;
 import net.minecraft.util.Hand;
-import net.minecraft.util.hit.BlockHitResult;
 import net.minecraft.util.math.BlockPos;
-import net.minecraft.util.math.Box;
 import net.minecraft.util.math.Direction;
 import net.minecraft.util.math.MathHelper;
 import net.minecraft.util.math.Vec3d;
-import net.minecraft.world.World;
 import org.lwjgl.glfw.GLFW;
 
-import java.util.ArrayList;
-import java.util.Comparator;
-import java.util.List;
+import java.util.Random;
 
 public class AutoMineClient implements ClientModInitializer {
-    private static final int OFFHAND_SLOT = 45;
-    private static final int HUNGER_THRESHOLD = 14;
-    private static final float LOGOUT_HEALTH_THRESHOLD = 4.0f; // 2 serca
-    private static final ItemStack OBSIDIAN_ICON = new ItemStack(Items.OBSIDIAN);
 
-    private enum Stage {
-        IDLE("Bezczynny"),
-        SCANNING_OVERWORLD("Szukam portalu / skrzyni / /home"),
-        ENTERING_PORTAL("Wchodzę do portalu"),
-        SEALING_LAVA("Muruję lawę"),
-        MINING_PORTAL("Kopię portal w Netherze"),
-        COLLECTING_OBSIDIAN("Zbieram obsydian"),
-        GOING_HOME("Wracam /home"),
-        DEPOSITING_CHEST("Odkładam do skrzyni (64)");
-
-        final String label;
-        Stage(String label) { this.label = label; }
-    }
+    private static final int REPAIR_INTERVAL_TICKS = 10 * 60 * 20; // 10 minut
+    private static final int TRASH_INTERVAL_TICKS  = 30 * 60 * 20; // 30 minut
+    private static final double MAX_REACH = 4.5;
 
     private static KeyBinding toggleKey;
-    private static KeyBinding guiKey;
+    private boolean enabled = false;
 
-    private static boolean enabled = false;
-    private static boolean autoEat = true;
-    private static boolean sealLavaNearPortal = true;
-    private static int lavaSealRadius = 1; // 1 lub 2 bloki
-    private static boolean protectObsidianFromLava = true;
-    private static boolean smartScaffold = true;
-    private static boolean autoCollectDrops = true;
-    private static boolean useHomeAfterPortal = true;
-    private static boolean autoDepositAt64 = true;
-    private static boolean autoLogoutLowHp = true;
-    private static boolean hudVisible = true;
-    private static String homeCommand = "/home";
-    private static int depositThreshold = 64;
-    private static int stageTimeoutTicks = 220;
+    private int repairTimer = 0;
+    private int trashTimer = 0;
 
-    private static Stage stage = Stage.IDLE;
-    private static int round = 1;
-    private static int collectedObsidian = 0;
-    private static long startTimeMs = 0L;
-    private static int stageTicks = 0;
-    private static int actionCooldown = 0;
-    private static int swapCooldown = 0;
-    private static int jumpHoldTicks = 0;
-    private static int jumpCooldown = 0;
-    private static boolean eating = false;
-    private static int previousSlot = -1;
-    private static boolean homeSentInNether = false;
-    private static RegistryKey<World> lastWorldKey = null;
-    private static Vec3d lastPlayerPos = null;
-    private static BlockPos targetChestPos = null;
-    private static BlockPos targetPortalPos = null;
-    private static BlockPos suggestedHomePos = null;
+    // Stan obsługi /kosz
+    private boolean waitingForTrashGui = false;
+    private int trashGuiTimeout = 0;
+    private int trashActionCooldown = 0;
+
+    private BlockPos currentTarget = null;
+    private final Random random = new Random();
 
     @Override
     public void onInitializeClient() {
         toggleKey = KeyBindingHelper.registerKeyBinding(new KeyBinding(
-                "key.automine.toggle", InputUtil.Type.KEYSYM, GLFW.GLFW_KEY_G, KeyBinding.Category.MISC
-        ));
-        guiKey = KeyBindingHelper.registerKeyBinding(new KeyBinding(
-                "key.automine.gui", InputUtil.Type.KEYSYM, GLFW.GLFW_KEY_RIGHT_SHIFT, KeyBinding.Category.MISC
+                "key.leafminer.toggle",
+                InputUtil.Type.KEYSYM,
+                GLFW.GLFW_KEY_K,
+                "category.leafminer"
         ));
 
-        HudRenderCallback.EVENT.register((ctx, tickCounter) -> {
-            if (hudVisible) renderHud(ctx);
-        });
         ClientTickEvents.END_CLIENT_TICK.register(this::onTick);
     }
 
-    private static void setEnabled(MinecraftClient client, boolean state) {
-        enabled = state;
-        if (enabled) {
-            if (startTimeMs == 0L) startTimeMs = System.currentTimeMillis();
-            if (client.world != null && client.player != null) {
-                lastWorldKey = client.world.getRegistryKey();
-                lastPlayerPos = client.player.getEntityPos();
+    private void onTick(MinecraftClient client) {
+        if (client.player == null || client.world == null || client.interactionManager == null) {
+            return;
+        }
+
+        // Przełączanie moda klawiszem K
+        while (toggleKey.wasPressed()) {
+            enabled = !enabled;
+            currentTarget = null;
+            waitingForTrashGui = false;
+            client.player.sendMessage(
+                    Text.literal("§a[LeafMiner] " + (enabled ? "Włączony" : "Wyłączony")),
+                    true
+            );
+        }
+
+        if (!enabled) {
+            return;
+        }
+
+        // 1. /repairall co 10 minut
+        repairTimer++;
+        if (repairTimer >= REPAIR_INTERVAL_TICKS) {
+            repairTimer = 0;
+            sendCommand(client, "repairall");
+        }
+
+        // 2. /kosz co 30 minut
+        trashTimer++;
+        if (trashTimer >= TRASH_INTERVAL_TICKS && !waitingForTrashGui) {
+            trashTimer = 0;
+            waitingForTrashGui = true;
+            trashGuiTimeout = 60;
+            sendCommand(client, "kosz");
+            return;
+        }
+
+        if (waitingForTrashGui) {
+            handleTrashGui(client);
+            return;
+        }
+
+        if (client.currentScreen != null) {
+            return;
+        }
+
+        // 3. Wybierz motykę na pasku
+        if (!selectHoe(client)) {
+            return;
+        }
+
+        // 4. Znajdź najbliższy liść dębu / ciemnego dębu
+        if (currentTarget == null || !isValidLeaf(client, currentTarget)) {
+            currentTarget = findNearestLeaf(client);
+            if (currentTarget == null) {
+                return;
             }
-            if (client.world != null && client.world.getRegistryKey() == World.NETHER) {
-                stage = sealLavaNearPortal ? Stage.SEALING_LAVA : Stage.MINING_PORTAL;
-            } else {
-                stage = Stage.SCANNING_OVERWORLD;
+        }
+
+        // 5. Płynny, naturalny obrót kamery
+        boolean aimed = rotateSmoothlyTowards(client, Vec3d.ofCenter(currentTarget));
+
+        // 6. Kopanie bloku
+        if (aimed) {
+            Direction side = getClosestSide(client, currentTarget);
+            client.interactionManager.updateBlockBreakingProgress(currentTarget, side);
+            client.player.swingHand(Hand.MAIN_HAND);
+
+            if (!isValidLeaf(client, currentTarget)) {
+                currentTarget = null;
             }
-            stageTicks = 0;
-            homeSentInNether = false;
-            jumpHoldTicks = 0;
-            jumpCooldown = 0;
+        }
+    }
+
+    private void handleTrashGui(MinecraftClient client) {
+        if (client.currentScreen instanceof GenericContainerScreen screen) {
+            if (trashActionCooldown > 0) {
+                trashActionCooldown--;
+                return;
+            }
+
+            GenericContainerScreenHandler handler = screen.getScreenHandler();
+            int containerSize = handler.getInventory().size();
+
+            for (int i = containerSize; i < handler.slots.size(); i++) {
+                ItemStack stack = handler.getSlot(i).getStack();
+                if (!stack.isEmpty() && shouldTrashItem(stack)) {
+                    client.interactionManager.clickSlot(
+                            handler.syncId,
+                            i,
+                            0,
+                            SlotActionType.QUICK_MOVE,
+                            client.player
+                    );
+                    trashActionCooldown = 2 + random.nextInt(3);
+                    return;
+                }
+            }
+
+            client.player.closeHandledScreen();
+            waitingForTrashGui = false;
         } else {
-            stopMovement(client);
-            stopEating(client);
-            stage = Stage.IDLE;
-            stageTicks = 0;
-            jumpHoldTicks = 0;
-            jumpCooldown = 0;
-        }
-    }
-
-    private static void handleWorldOrTeleportChange(MinecraftClient client) {
-        if (client.player == null || client.world == null) return;
-        RegistryKey<World> currentWorld = client.world.getRegistryKey();
-        Vec3d currentPos = client.player.getEntityPos();
-
-        boolean worldChanged = lastWorldKey != null && !lastWorldKey.equals(currentWorld);
-        boolean teleported = lastPlayerPos != null && lastPlayerPos.squaredDistanceTo(currentPos) > 12.0;
-
-        lastWorldKey = currentWorld;
-        lastPlayerPos = currentPos;
-
-        if ((worldChanged || teleported) && enabled) {
-            stopMovement(client);
-            stageTicks = 0;
-            actionCooldown = 2;
-            client.player.setVelocity(0.0, client.player.getVelocity().y, 0.0);
-
-            if (currentWorld == World.NETHER) {
-                stage = sealLavaNearPortal ? Stage.SEALING_LAVA : Stage.MINING_PORTAL;
-            } else {
-                homeSentInNether = false;
-                stage = Stage.SCANNING_OVERWORLD;
+            trashGuiTimeout--;
+            if (trashGuiTimeout <= 0) {
+                waitingForTrashGui = false;
             }
         }
     }
 
-    private static void keepSteakInOffhand(MinecraftClient client) {
-        if (swapCooldown > 0 || client.interactionManager == null || client.player == null || client.currentScreen != null) return;
-        ItemStack offhand = client.player.getOffHandStack();
-        if (offhand.isOf(Items.COOKED_BEEF) && offhand.getCount() >= offhand.getMaxCount()) return;
+    private boolean shouldTrashItem(ItemStack stack) {
+        Item item = stack.getItem();
 
-        int sourceSlot = findInventorySteakSlot(client.player);
-        if (sourceSlot == -1 || sourceSlot == OFFHAND_SLOT) return;
+        // Zostawiamy motykę, liście dębu/ciemnego dębu oraz jabłka
+        if (item instanceof HoeItem) {
+            return false;
+        }
+        if (item == Items.OAK_LEAVES || item == Items.DARK_OAK_LEAVES || item == Items.APPLE) {
+            return false;
+        }
 
-        int syncId = client.player.playerScreenHandler.syncId;
-        client.interactionManager.clickSlot(syncId, sourceSlot, 0, SlotActionType.PICKUP, client.player);
-        client.interactionManager.clickSlot(syncId, OFFHAND_SLOT, 0, SlotActionType.PICKUP, client.player);
+        // Reszta (patyki, sadzonki itp.) leci do /kosz
+        return true;
+    }
 
-        if (!client.player.currentScreenHandler.getCursorStack().isEmpty()) {
+    private boolean selectHoe(MinecraftClient
